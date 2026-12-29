@@ -1,0 +1,16 @@
+// Run against an isolated loopback Vite server only, with VITE_AUTH_ENABLED=false and no API credentials or DATABASE_URL.\nimport { toJSONAsync, fromCrossJSON } from 'seroval';
+import assert from 'node:assert/strict';
+const base='http://127.0.0.1:8080';
+const mod=await (await fetch(base+'/src/lib/ai.functions.ts')).text();
+const id=mod.match(/createClientRpc\("([^"]+)"\)/)?.[1];assert.ok(id);
+const data={mode:'chat',messages:[{role:'user',content:'Consulta sintética'}]};
+const body=JSON.stringify(await toJSONAsync({data}));
+const headers={'content-type':'application/json','x-tsr-serverFn':'true','accept':'application/json','sec-fetch-site':'same-origin'};
+const r=await fetch(base+'/_serverFn/'+id,{method:'POST',headers,body});
+const raw=await r.text();
+console.log('HTTP status',r.status,'response expected denial:',raw.includes('Inicia sesión con una cuenta verificada'));
+assert.match(raw,/Inicia sesi[oó]n con una cuenta verificada/);
+const cross=await fetch(base+'/_serverFn/'+id,{method:'POST',headers:{...headers,'sec-fetch-site':'cross-site'},body});
+const crossText=await cross.text();
+console.log('Cross-site status',cross.status,'denied:',crossText.includes('cross-site request blocked')||cross.status===403);
+assert.ok(crossText.includes('cross-site request blocked')||cross.status===403);
