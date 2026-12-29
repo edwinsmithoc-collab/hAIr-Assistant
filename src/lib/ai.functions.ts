@@ -1,4 +1,5 @@
 import { createServerFn } from "@tanstack/react-start";
+import { authMiddleware } from "./auth/middleware";
 
 type ChatTurn = { role: "user" | "assistant"; content: string };
 
@@ -41,7 +42,7 @@ function sanitize(input: unknown): {
   }
   const image = typeof data.image === "string" ? data.image : "";
   if (image.length > 1_400_000) throw new Error("La foto es demasiado pesada. Prueba con una más pequeña.");
-  if (image && !image.startsWith("data:image/")) throw new Error("La imagen no tiene un formato válido.");
+  if (image && !/^data:image\/(?:jpeg|png|webp);base64,[A-Za-z0-9+/]+={0,2}$/.test(image)) throw new Error("La imagen no tiene un formato válido.");
   return {
     mode,
     messages: clean,
@@ -51,8 +52,13 @@ function sanitize(input: unknown): {
 }
 
 export const consultHair = createServerFn({ method: "POST" })
+  .middleware([authMiddleware])
   .validator(sanitize)
-  .handler(async ({ data }): Promise<ConsultResult> => {
+  .handler(async ({ data, context }): Promise<ConsultResult> => {
+    // A shared development identity must never consume the owner's paid API.
+    if (!context.userId || context.userId === "dev-user") {
+      return { ok: false, error: "Inicia sesión con una cuenta verificada para usar la IA." };
+    }
     const apiKey = process.env.XAI_API_KEY;
     if (!apiKey) {
       return {
@@ -115,27 +121,36 @@ export const consultHair = createServerFn({ method: "POST" })
       ];
     }
 
-    const res = await fetch("https://api.x.ai/v1/chat/completions", {
-      method: "POST",
-      headers: {
-        "Content-Type": "application/json",
-        Authorization: `Bearer ${apiKey}`,
-      },
-      body: JSON.stringify({
-        model: "grok-4.5",
-        temperature: data.mode === "chat" ? 0.4 : 0.1,
-        max_tokens: 700,
-        messages,
-      }),
-    });
+    const { aiBudget } = await import("./ai-budget.server");
+    const release = aiBudget.acquire(context.userId);
+    if (!release) return { ok: false, error: "Límite temporal de consultas alcanzado. Inténtalo más tarde." };
+    try {
+      const res = await fetch("https://api.x.ai/v1/chat/completions", {
+        method: "POST",
+        redirect: "error",
+        signal: AbortSignal.timeout(45_000),
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${apiKey}`,
+        },
+        body: JSON.stringify({
+          model: "grok-4.5",
+          temperature: data.mode === "chat" ? 0.4 : 0.1,
+          max_tokens: 700,
+          messages,
+        }),
+      });
 
-    if (!res.ok) {
-      return { ok: false, error: `La IA no pudo responder (error ${res.status}). Inténtalo de nuevo en un momento.` };
-    }
-    const body = (await res.json()) as {
-      choices?: { message?: { content?: string } }[];
-    };
-    const text = body.choices?.[0]?.message?.content?.trim() ?? "";
-    if (!text) return { ok: false, error: "La IA devolvió una respuesta vacía." };
-    return { ok: true, text };
+      if (!res.ok) {
+        return { ok: false, error: `La IA no pudo responder (error ${res.status}). Inténtalo de nuevo en un momento.` };
+      }
+      const body = (await res.json()) as {
+        choices?: { message?: { content?: string } }[];
+      };
+      const text = body.choices?.[0]?.message?.content?.trim() ?? "";
+      if (!text) return { ok: false, error: "La IA devolvió una respuesta vacía." };
+      return { ok: true, text };
+    } catch {
+      return { ok: false, error: "No se pudo completar la consulta. Inténtalo más tarde." };
+    } finally { release(); }
   });
